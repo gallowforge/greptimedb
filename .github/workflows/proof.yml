@@ -1,0 +1,298 @@
+name: proof
+
+# Fork only. Shows when the certificates in
+# tests-integration/fixtures/etcd-tls-certs stop working, and that the
+# regenerated files keep working.
+#
+# The runner's clock is moved with `sudo date -s` after everything is
+# downloaded and compiled, and put back inside the same step (cell.sh).
+# etcd runs in a container and reads the host clock.
+
+on:
+  push:
+    branches: [proof-etcd-tls-certs]
+
+permissions:
+  contents: read
+
+env:
+  PRESENT_REF: 0cf92c81e7b17587d0392681fa8a9d8115260ead
+  FIXED_REF: 233601cfad75d996541c538c2c0f1661d9f28e97
+  ETCD_IMAGE: greptime/etcd:3.6.1-debian-12-r3
+
+jobs:
+  generate:
+    # What the script makes on a runner: the script of FIXED_REF run with no
+    # arguments over the files of PRESENT_REF.
+    name: generate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PRESENT_REF }}
+          persist-credentials: false
+      - name: Take the script of the fix
+        run: |
+          git fetch -q --depth 1 origin "$FIXED_REF"
+          git checkout -q "$FIXED_REF" -- scripts/generate-etcd-tls-certs.sh
+          git diff --cached
+      - name: Run it
+        run: |
+          openssl version
+          ./scripts/generate-etcd-tls-certs.sh
+          git status --short
+      - name: The result
+        run: |
+          cd tests-integration/fixtures/etcd-tls-certs
+          for f in ca server client; do
+            echo "== $f.crt"
+            openssl x509 -in $f.crt -noout -text -certopt no_sigdump,no_pubkey
+          done
+          cat ca.srl
+          head -1 ./*-key.pem
+          openssl verify -CAfile ca.crt server.crt client.crt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-${{ matrix.os }}
+          path: tests-integration/fixtures/etcd-tls-certs/
+
+  handshake:
+    # No Rust: etcd in its container, openssl and curl on the runner.
+    name: handshake, run ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PRESENT_REF }}
+          path: present
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIXED_REF }}
+          path: fixed
+          persist-credentials: false
+      - name: Versions, and the etcd image
+        run: |
+          openssl version
+          curl --version | head -1
+          docker version --format 'docker {{.Server.Version}}'
+          docker compose version
+          for i in 1 2 3; do docker pull -q "$ETCD_IMAGE" && break; sleep $((i * 5)); done
+          docker image inspect "$ETCD_IMAGE" --format '{{.Id}} {{index .RepoDigests 0}}'
+          docker run --rm --entrypoint etcd "$ETCD_IMAGE" --version
+          diff -r present/tests-integration/fixtures/docker-compose.yml fixed/tests-integration/fixtures/docker-compose.yml && echo "docker-compose.yml is the same in both trees"
+          timedatectl status | head -8 || true
+          systemctl is-active chrony systemd-timesyncd || true
+
+      - name: "present files, today (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present today now pass
+      - name: "present files, 2027-08-25 12:00 UTC, the day before the end (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present 2027-08-25 "2027-08-25 12:00:00" pass
+      - name: "present files, 2027-08-27 12:00 UTC, the day after the end (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present 2027-08-27 "2027-08-27 12:00:00" fail
+      - name: "present files, 2036-01-01 12:00 UTC (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present 2036-01-01 "2036-01-01 12:00:00" fail
+      - name: "fixed files, today (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed today now pass
+      - name: "fixed files, 2027-08-25 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed 2027-08-25 "2027-08-25 12:00:00" pass
+      - name: "fixed files, 2027-08-27 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed 2027-08-27 "2027-08-27 12:00:00" pass
+      - name: "fixed files, 2036-01-01 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed 2036-01-01 "2036-01-01 12:00:00" pass
+
+      - name: Results against what is expected
+        if: ${{ !cancelled() }}
+        run: |
+          date -u
+          proof/check.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: handshake-run${{ matrix.run }}
+          path: ${{ runner.temp }}/out/
+
+  test:
+    # The project's own test, compiled once with the real clock.
+    name: test_create_etcd_client_with_mtls_and_ca, run ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1]
+    env:
+      CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: 0
+      # Not in the project's CI: no debug info, to keep the build small.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PRESENT_REF }}
+          path: present
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIXED_REF }}
+          path: fixed
+          persist-credentials: false
+      - name: The two trees differ only in the script and the certificate files
+        run: |
+          diff -rq present fixed -x .git || true
+          nproc
+          free -g | head -2
+          df -h / | tail -1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@3.23.4
+      - uses: rui314/setup-mold@v1
+      - name: Install toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+          rustflags: ""
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: present -> target
+          shared-key: proof-common-meta
+          cache-all-crates: "true"
+          cache-on-failure: "true"
+      - name: Versions, and the etcd image
+        run: |
+          openssl version
+          curl --version | head -1
+          docker compose version
+          for i in 1 2 3; do docker pull -q "$ETCD_IMAGE" && break; sleep $((i * 5)); done
+          docker image inspect "$ETCD_IMAGE" --format '{{.Id}} {{index .RepoDigests 0}}'
+          docker run --rm --entrypoint etcd "$ETCD_IMAGE" --version
+
+      - name: Build the test binary of common-meta (real clock)
+        working-directory: present
+        run: |
+          rustc --version
+          cargo --version
+          start=$(date +%s)
+          cargo test --locked -p common-meta --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          end=$(date +%s)
+          echo "build took $((end - start)) seconds"
+          bin=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "common_meta" and .profile.test == true) | .executable' "$RUNNER_TEMP/build.json" | tail -1)
+          ls -la "$bin"
+          echo "TEST_BIN=$bin" >> "$GITHUB_ENV"
+          "$bin" --list 2> /dev/null | grep -c ': test$'
+          "$bin" --list 2> /dev/null | grep 'test_create_etcd_client_with_mtls_and_ca'
+          df -h / | tail -1
+          cat > "$RUNNER_TEMP/now.rs" <<'END'
+          use std::time::{SystemTime, UNIX_EPOCH};
+          fn main() {
+              println!("{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+          }
+          END
+          rustc -O -o "$RUNNER_TEMP/now" "$RUNNER_TEMP/now.rs"
+          "$RUNNER_TEMP/now"
+      - name: "Control: without GT_ETCD_TLS_ENDPOINTS the test returns at once"
+        working-directory: present/src/common/meta
+        run: |
+          CARGO_MANIFEST_DIR="$PWD" "$TEST_BIN" --exact kv_backend::etcd::tests::test_create_etcd_client_with_mtls_and_ca --nocapture
+
+      - name: "present files, today (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present today now pass
+      - name: "present files, 2027-08-25 12:00 UTC, the day before the end (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present 2027-08-25 "2027-08-25 12:00:00" pass
+      - name: "present files, 2027-08-27 12:00 UTC, the day after the end (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present 2027-08-27 "2027-08-27 12:00:00" fail
+      - name: "present files, 2036-01-01 12:00 UTC (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh present 2036-01-01 "2036-01-01 12:00:00" fail
+      - name: "fixed files, today (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed today now pass
+      - name: "fixed files, 2027-08-25 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed 2027-08-25 "2027-08-25 12:00:00" pass
+      - name: "fixed files, 2027-08-27 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed 2027-08-27 "2027-08-27 12:00:00" pass
+      - name: "fixed files, 2036-01-01 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/cell.sh fixed 2036-01-01 "2036-01-01 12:00:00" pass
+
+      - name: Results against what is expected
+        if: ${{ !cancelled() }}
+        run: |
+          date -u
+          proof/check.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: test-run${{ matrix.run }}
+          path: ${{ runner.temp }}/out/
+
+  lint:
+    name: checks of the project on the fix commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIXED_REF }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: The commit
+        run: |
+          git log -1 --format='%H%n%an <%ae>%n%s%n%n%b'
+          git show --stat --format= HEAD
+      - name: Typos (as checks.yml)
+        uses: crate-ci/typos@v1.50.2
+      - name: License header (as checks.yml)
+        uses: korandoru/hawkeye@v5
+      - name: Title pattern of cyborg/bin/check-pull-request.ts
+        run: |
+          python3 - <<'END'
+          import re, subprocess, sys
+          subject = subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True).strip()
+          m = re.match(r'^(\w*)(?:\((.*)\))?!?: (.*)$', subject)
+          types = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]
+          ok = bool(m) and m.group(1) in types
+          print(subject, "->", "type", m.group(1) if m else None, "ok" if ok else "NOT ok")
+          sys.exit(0 if ok else 1)
+          END
+      - name: Sign-off matches the author
+        run: |
+          a=$(git log -1 --format='%an <%ae>')
+          git log -1 --format=%b | grep -Fx "Signed-off-by: $a"
+      - name: Script syntax, and the script still runs with a folder and a number of days
+        run: |
+          bash -n scripts/generate-etcd-tls-certs.sh
+          ./scripts/generate-etcd-tls-certs.sh "$RUNNER_TEMP/c" 30 > /dev/null
+          openssl x509 -in "$RUNNER_TEMP/c/server.crt" -noout -dates
