@@ -17,7 +17,7 @@ permissions:
 
 env:
   PRESENT_REF: 0cf92c81e7b17587d0392681fa8a9d8115260ead
-  FIXED_REF: 233601cfad75d996541c538c2c0f1661d9f28e97
+  FIXED_REF: 58452d19b6c3365c1f132f8d06632e3d108ccf10
   ETCD_IMAGE: greptime/etcd:3.6.1-debian-12-r3
 
 jobs:
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,7 +142,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1]
+        run: [1, 2]
     env:
       CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       CARGO_INCREMENTAL: 0
