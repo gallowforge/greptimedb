@@ -6,7 +6,7 @@
 set -euo pipefail
 
 CERT_DIR="${1:-$(dirname "$0")/../tests-integration/fixtures/etcd-tls-certs}"
-DAYS="${2:-365}"
+DAYS="${2:-3650}"
 
 echo "Generating TLS certificates for etcd in ${CERT_DIR}..."
 
